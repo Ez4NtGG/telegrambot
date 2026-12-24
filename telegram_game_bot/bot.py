@@ -22,6 +22,7 @@ from aiogram.types import (
     KeyboardButton,
     Message,
     ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
 )
 from dotenv import load_dotenv
 
@@ -384,6 +385,7 @@ def main_keyboard() -> ReplyKeyboardMarkup:
             [KeyboardButton(text="ℹ️ Правила")],
         ],
         resize_keyboard=True,
+        one_time_keyboard=True,
         input_field_placeholder="Обери дію",
     )
 
@@ -497,7 +499,7 @@ async def show_profile(message: Message) -> None:
                 f"• {CATEGORIES[item['category']]} — {outcome}, ставка {item['stake']} см "
                 f"(суперник: {escape(opponent['full_name']) if opponent else 'Учасник'})"
             )
-    await message.answer("\n".join(lines), reply_markup=main_keyboard())
+    await message.answer("\n".join(lines))
 
 
 @router.message(CommandStart())
@@ -511,12 +513,18 @@ async def start_handler(message: Message) -> None:
             f"Привіт! Це ігровий бот 18+ у режимі <b>{MODE_NAME}</b>.\n\n"
             "Додай мене до групи, щоб вести спільний рейтинг і грати в дуелі. "
             "Статистика в кожній групі окрема.",
-            reply_markup=main_keyboard(),
+            reply_markup=ReplyKeyboardRemove(),
         )
         return
     if not await authorize_message(message):
         return
-    await message.answer("Бот активний у цій групі. Обирай дію:", reply_markup=main_keyboard())
+    await message.answer(
+        "Бот активний у цій групі. Меню доступне через клавіатуру Telegram: "
+        "натисни маленьку іконку клавіатури біля поля повідомлення, щоб "
+        "розгорнути або згорнути кнопки. Після вибору кнопки меню може "
+        "автоматично згортатися.",
+        reply_markup=main_keyboard(),
+    )
 
 
 @router.callback_query(F.data == "age:yes")
@@ -528,8 +536,8 @@ async def age_yes(callback: CallbackQuery) -> None:
     db.upsert_member(callback.message.chat.id, callback.from_user.id, callback.from_user.username, callback.from_user.full_name)
     await callback.answer("Вік підтверджено.")
     await callback.message.answer(
-        "✅ Доступ активовано. Пам’ятай: це лише гра з умовними балами.",
-        reply_markup=main_keyboard(),
+        "✅ Доступ активовано. Пам’ятай: це лише гра з умовними балами. Меню можна відкрити командою /menu.",
+        reply_markup=ReplyKeyboardRemove(),
     )
 
 
@@ -546,7 +554,21 @@ async def age_no(callback: CallbackQuery) -> None:
 @router.message(Command("menu"))
 async def menu_command(message: Message) -> None:
     if await authorize_message(message):
-        await message.answer("Обери дію:", reply_markup=main_keyboard())
+        await message.answer(
+            "Обери дію. Щоб згорнути або знову розгорнути меню, "
+            "натисни іконку клавіатури біля поля повідомлення.",
+            reply_markup=main_keyboard(),
+        )
+
+
+@router.message(Command("hide"))
+async def hide_menu_command(message: Message) -> None:
+    # Не використовуємо ReplyKeyboardRemove: він повністю прибирає
+    # клавіатуру й може забрати кнопку перемикання в інтерфейсі Telegram.
+    await message.answer(
+        "Щоб згорнути меню, натисни маленьку іконку клавіатури біля поля повідомлення. "
+        "Клавіатура залишиться доступною через цю іконку."
+    )
 
 
 @router.message(Command("rules"))
@@ -577,7 +599,7 @@ async def rules_handler(message: Message) -> None:
             "8. Є профіль, історія дуелей і рейтинг окремо для кожної групи."
         )
     text += "\n\nУсі сантиметри — умовні ігрові бали. Ставки лише віртуальні, без реальних грошей."
-    await message.answer(text, reply_markup=main_keyboard())
+    await message.answer(text)
 
 
 @router.message(F.text == "➕ Додати")
