@@ -36,6 +36,8 @@ if BOT_MODE not in {"classic", "improved"}:
 
 MODE_NAME = "Класичний" if BOT_MODE == "classic" else "Покращений"
 CHALLENGE_MINUTES = 10 if BOT_MODE == "classic" else 3
+JACKPOT_CHANCE_PERCENT = 1  # Шанс джекпоту під час кожного доступного нарахування
+JACKPOT_REWARD = 100
 
 CATEGORIES: dict[str, str] = {
     "boobs": "Сиськи",
@@ -426,6 +428,13 @@ def local_day() -> str:
     return datetime.now(ZoneInfo("Europe/Berlin")).date().isoformat()
 
 
+def roll_bonus() -> tuple[int, bool]:
+    """Return the bonus amount and whether the 1% jackpot was won."""
+    if secrets.randbelow(100) < JACKPOT_CHANCE_PERCENT:
+        return JACKPOT_REWARD, True
+    return secrets.randbelow(10) + 1, False
+
+
 def age_gate_text() -> str:
     return (
         "🔞 <b>Перевірка віку</b>\n\n"
@@ -548,7 +557,7 @@ async def rules_handler(message: Message) -> None:
     if BOT_MODE == "classic":
         text = (
             "ℹ️ <b>Правила — класичний режим</b>\n\n"
-            "1. Обираєш категорію та отримуєш випадково від 1 до 10 см.\n"
+            "1. Звичайний бонус — від 1 до 10 см; із шансом 1% випадає джекпот +100 см.\n"
             "2. Додавати можна без денного ліміту.\n"
             "3. Для дуелі напиши: <code>/duel @username сиськи 5</code>.\n"
             "4. Суперник приймає або відхиляє виклик кнопкою. Переможець визначається випадково.\n"
@@ -558,13 +567,14 @@ async def rules_handler(message: Message) -> None:
     else:
         text = (
             "ℹ️ <b>Правила — покращений режим</b>\n\n"
-            "1. У кожній категорії можна отримати від 1 до 10 см один раз на день.\n"
-            "2. Для дуелі напиши: <code>/duel @username сиськи 5</code>.\n"
-            "3. Суперник має прийняти виклик протягом 3 хвилин.\n"
-            "4. Переможець визначається чесним кидком кубиків: найкращий результат із трьох раундів.\n"
-            "5. Обидва гравці повинні мати достатньо балів для ставки.\n"
-            "6. Не можна брати участь у кількох активних дуелях одночасно.\n"
-            "7. Є профіль, історія дуелей і рейтинг окремо для кожної групи."
+            "1. У кожній категорії можна отримати бонус один раз на день: зазвичай від 1 до 10 см.\n"
+            "2. Є шанс 1% виграти джекпот +100 см замість звичайного бонусу.\n"
+            "3. Для дуелі напиши: <code>/duel @username сиськи 5</code>.\n"
+            "4. Суперник має прийняти виклик протягом 3 хвилин.\n"
+            "5. Переможець визначається чесним кидком кубиків: найкращий результат із трьох раундів.\n"
+            "6. Обидва гравці повинні мати достатньо балів для ставки.\n"
+            "7. Не можна брати участь у кількох активних дуелях одночасно.\n"
+            "8. Є профіль, історія дуелей і рейтинг окремо для кожної групи."
         )
     text += "\n\nУсі сантиметри — умовні ігрові бали. Ставки лише віртуальні, без реальних грошей."
     await message.answer(text, reply_markup=main_keyboard())
@@ -586,7 +596,7 @@ async def add_callback(callback: CallbackQuery) -> None:
     if category not in CATEGORIES:
         await callback.answer("Невідома категорія.", show_alert=True)
         return
-    amount = secrets.randbelow(10) + 1
+    amount, jackpot = roll_bonus()
     chat_id = callback.message.chat.id
     user_id = callback.from_user.id
     if BOT_MODE == "improved":
@@ -596,10 +606,18 @@ async def add_callback(callback: CallbackQuery) -> None:
             return
     else:
         total = db.add_cm(chat_id, user_id, category, amount)
-    await callback.answer(f"+{amount} см!")
+    if jackpot:
+        await callback.answer("🎰 ДЖЕКПОТ! +100 см!", show_alert=True)
+        result_title = "🎰 <b>ДЖЕКПОТ!</b>"
+        result_detail = "Тобі неймовірно пощастило — випало <b>+100 см</b>!"
+    else:
+        await callback.answer(f"+{amount} см!")
+        result_title = "🎉 <b>Бонус отримано!</b>"
+        result_detail = f"Тобі випало <b>+{amount} см</b>."
     await callback.message.answer(
-        f"🎉 {escape(callback.from_user.full_name)}, тобі випало <b>+{amount} см</b> до категорії "
-        f"<b>{CATEGORIES[category]}</b>!\nТепер у тебе: <b>{total} см</b>."
+        f"{result_title} {escape(callback.from_user.full_name)}\n"
+        f"{result_detail} Категорія: <b>{CATEGORIES[category]}</b>.\n"
+        f"Тепер у тебе: <b>{total} см</b>."
     )
 
 
