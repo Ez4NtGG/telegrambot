@@ -11,11 +11,13 @@ from pathlib import Path
 from typing import Iterator
 from zoneinfo import ZoneInfo
 
-from aiogram import Bot, Dispatcher, Router
+from aiogram import Bot, Dispatcher, Router, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandObject, CommandStart
-from aiogram.types import BotCommand, CallbackQuery, Message, ReplyKeyboardRemove
+from aiogram.types import (
+    BotCommand, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, ReplyKeyboardRemove
+)
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -47,6 +49,7 @@ router = Router()
 dp = Dispatcher()
 dp.include_router(router)
 bot_username = ""
+pending_duel_category: dict[tuple[int, int], str] = {}
 
 
 class Database:
@@ -426,24 +429,52 @@ def age_gate_text() -> str:
 
 def command_help_text() -> str:
     return (
-        "👑 <b>Керування ботом — тільки командами</b>\n\n"
-        "<b>Основні команди</b>\n"
-        "• <code>/add сиськи</code> — отримати бонус у категорії\n"
-        "• <code>/add жопа</code> — отримати бонус у категорії\n"
-        "• <code>/add член</code> — отримати бонус у категорії\n"
-        "• <code>/top сиськи</code> — рейтинг категорії\n"
-        "• <code>/top жопа</code> — рейтинг категорії\n"
-        "• <code>/top член</code> — рейтинг категорії\n"
+        "👑 <b>Команди DavydGameBot</b>\n\n"
+        "<b>Бонус</b>\n"
+        "• <code>/bonus</code> — відкрити вибір категорії кнопками\n"
+        "• <code>/add сиськи</code>, <code>/add жопа</code>, <code>/add член</code> — додати бонус напряму\n\n"
+        "<b>Дуель</b>\n"
+        "• <code>/duel</code> — відкрити вибір категорії дуелі\n"
+        "• <code>/duel @username сиськи 5</code> — одразу кинути виклик\n"
+        "• <code>/accept ID</code> — прийняти виклик; <code>/decline ID</code> — відхилити\n\n"
+        "<b>Інші розділи</b>\n"
+        "• <code>/top</code> — вибрати категорію рейтингу кнопками; або <code>/top сиськи</code>\n"
         "• <code>/profile</code> — твій профіль у цій групі\n"
-        "• <code>/duel @username сиськи 5</code> — виклик на дуель\n"
-        "• <code>/accept ID</code> — прийняти виклик\n"
-        "• <code>/decline ID</code> — відхилити виклик\n"
         "• <code>/rules</code> — правила гри\n"
-        "• <code>/menu</code> — показати цей список\n\n"
-        "Для дуелі бот надішле її номер (ID). Відповідай командою "
-        "<code>/accept ID</code> або <code>/decline ID</code>.\n"
-        "Категорії можна писати українською або англійською."
+        "• <code>/menu</code> — показати цей список команд\n\n"
+        "Головного меню з п'ятьма кнопками немає. Кнопки з'являються лише після відповідної команди.\n"
+        "Усі сантиметри — умовні ігрові бали; ставки лише віртуальні."
     )
+
+
+def top_categories_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="Сиськи", callback_data="top:boobs"),
+            InlineKeyboardButton(text="Жопа", callback_data="top:ass"),
+            InlineKeyboardButton(text="Член", callback_data="top:dick"),
+        ]
+    ])
+
+
+def bonus_categories_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="Сиськи", callback_data="bonus:boobs"),
+            InlineKeyboardButton(text="Жопа", callback_data="bonus:ass"),
+            InlineKeyboardButton(text="Член", callback_data="bonus:dick"),
+        ]
+    ])
+
+
+def duel_categories_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="Сиськи", callback_data="duelcat:boobs"),
+            InlineKeyboardButton(text="Жопа", callback_data="duelcat:ass"),
+            InlineKeyboardButton(text="Член", callback_data="duelcat:dick"),
+        ]
+    ])
 
 
 async def authorize_message(message: Message) -> bool:
@@ -529,11 +560,11 @@ async def start_handler(message: Message) -> None:
         return
     intro = (
         f"Привіт! Це ігровий бот 18+ у режимі <b>{MODE_NAME}</b>.\n\n"
-        "Усі дії виконуються командами — жодних кнопок у чаті.\n"
-        "Надішли /menu, щоб побачити список команд.\n"
-        "Статистика в кожній групі окрема."
+        "Постійної клавіатури та загального меню з кнопками немає.\n"
+        "Викликай потрібний розділ окремою командою: /bonus, /duel, /top, /profile або /rules.\n"
+        "Напиши /menu, щоб побачити всі команди. Статистика в кожній групі окрема."
     )
-    # ReplyKeyboardRemove clears the old custom keyboard from earlier bot versions.
+    # Clear the legacy reply keyboard from earlier versions; inline buttons are sent in chat.
     await message.answer(intro, reply_markup=ReplyKeyboardRemove())
 
 
@@ -564,9 +595,10 @@ async def under_age_command(message: Message) -> None:
 
 @router.message(Command("menu"))
 @router.message(Command("help"))
+@router.message(lambda message: bool(message.text) and message.text.strip().casefold() in {"менюшка", "меню"})
 async def menu_command(message: Message) -> None:
     if await authorize_message(message):
-        # Removes a legacy reply keyboard from previous releases. No new keyboard is sent.
+        # Text-only command index. No global five-button menu is sent.
         await message.answer(command_help_text(), reply_markup=ReplyKeyboardRemove())
 
 
@@ -574,6 +606,17 @@ async def menu_command(message: Message) -> None:
 async def rules_handler(message: Message) -> None:
     if await authorize_message(message):
         await message.answer(rules_text())
+
+
+@router.message(Command("bonus"))
+async def bonus_command(message: Message) -> None:
+    if not await authorize_message(message):
+        return
+    await message.answer(
+        "➕ <b>Обери категорію для бонусу:</b>\n"
+        "Звичайний бонус — від 1 до 10 см; шанс джекпоту — 1% на +100 см.",
+        reply_markup=bonus_categories_keyboard(),
+    )
 
 
 @router.message(Command("add"))
@@ -584,8 +627,8 @@ async def add_command(message: Message, command: CommandObject) -> None:
     category = ALIASES.get(raw_category)
     if not category:
         await message.answer(
-            "Вкажи категорію: <code>/add сиськи</code>, "
-            "<code>/add жопа</code> або <code>/add член</code>."
+            "➕ <b>Обери категорію для бонусу:</b>",
+            reply_markup=bonus_categories_keyboard(),
         )
         return
 
@@ -624,8 +667,8 @@ async def top_command(message: Message, command: CommandObject) -> None:
     category = ALIASES.get(raw_category)
     if not category:
         await message.answer(
-            "Вкажи категорію: <code>/top сиськи</code>, "
-            "<code>/top жопа</code> або <code>/top член</code>."
+            "🏆 <b>Обери категорію рейтингу:</b>",
+            reply_markup=top_categories_keyboard(),
         )
         return
     rows = db.top(message.chat.id, category)
@@ -663,8 +706,18 @@ async def duel_command(message: Message, command: CommandObject) -> None:
     target_member: sqlite3.Row | None = None
     category: str | None = None
     stake: int | None = None
+    pending_category = pending_duel_category.get((message.chat.id, message.from_user.id))
+
+    if not args:
+        await message.answer(
+            "⚔️ <b>Обери категорію дуелі:</b>",
+            reply_markup=duel_categories_keyboard(),
+        )
+        return
+
     try:
         if message.reply_to_message and message.reply_to_message.from_user and len(args) == 2:
+            # Backward-compatible syntax: /duel 5 сиськи as a reply.
             target_user = message.reply_to_message.from_user
             target_id = target_user.id
             target_member = db.member(message.chat.id, target_id)
@@ -673,10 +726,29 @@ async def duel_command(message: Message, command: CommandObject) -> None:
             if not target_member and db.is_adult(target_id):
                 db.upsert_member(message.chat.id, target_id, target_user.username, target_user.full_name)
                 target_member = db.member(message.chat.id, target_id)
+        elif message.reply_to_message and message.reply_to_message.from_user and len(args) == 1 and pending_category:
+            # Wizard syntax after /duel -> category button: reply to opponent with /duel 5.
+            target_user = message.reply_to_message.from_user
+            target_id = target_user.id
+            target_member = db.member(message.chat.id, target_id)
+            stake = int(args[0])
+            category = pending_category
+            if not target_member and db.is_adult(target_id):
+                db.upsert_member(message.chat.id, target_id, target_user.username, target_user.full_name)
+                target_member = db.member(message.chat.id, target_id)
         elif len(args) == 3:
+            # Direct syntax always works, whether or not a category was selected first.
             username = args[0].lstrip("@")
             category = ALIASES.get(args[1].lower())
             stake = int(args[2])
+            target_member = db.member_by_username(message.chat.id, username)
+            if target_member:
+                target_id = int(target_member["user_id"])
+        elif len(args) == 2 and pending_category:
+            # Wizard syntax after /duel -> category button: /duel @username 5.
+            username = args[0].lstrip("@")
+            category = pending_category
+            stake = int(args[1])
             target_member = db.member_by_username(message.chat.id, username)
             if target_member:
                 target_id = int(target_member["user_id"])
@@ -684,8 +756,9 @@ async def duel_command(message: Message, command: CommandObject) -> None:
             raise ValueError
     except (ValueError, TypeError):
         await message.answer(
-            "Формат команди: <code>/duel @username сиськи 5</code>\n"
-            "Або відповіддю на повідомлення суперника: <code>/duel 5 сиськи</code>."
+            "Формат команди: <code>/duel @username сиськи 5</code>.\n"
+            "Або спочатку напиши /duel, обери категорію кнопкою, а потім: "
+            "<code>/duel @username 5</code> чи відповіддю на повідомлення суперника <code>/duel 5</code>."
         )
         return
 
@@ -715,6 +788,7 @@ async def duel_command(message: Message, command: CommandObject) -> None:
     if error:
         await message.answer(error)
         return
+    pending_duel_category.pop((message.chat.id, message.from_user.id), None)
     await message.answer(
         f"⚔️ <b>Виклик на дуель №{duel_id}!</b>\n\n"
         f"{escape(message.from_user.full_name)} викликає {display_member(target_member)}.\n"
@@ -812,11 +886,110 @@ async def accept_command(message: Message, command: CommandObject) -> None:
     )
 
 
-# Old inline-menu messages from previous versions may still exist in chat history.
-# Acknowledge their callbacks without creating or displaying any new buttons.
+@router.callback_query(F.data.startswith("bonus:"))
+async def bonus_category_callback(callback: CallbackQuery) -> None:
+    if not callback.from_user:
+        await callback.answer()
+        return
+    if not db.is_adult(callback.from_user.id):
+        await callback.answer("Спочатку підтверди вік 18+ у приватному чаті з ботом: /confirm18", show_alert=True)
+        return
+    if not isinstance(callback.message, Message):
+        await callback.answer("Не вдалося додати бонус.", show_alert=True)
+        return
+    category = callback.data.split(":", 1)[1]
+    if category not in CATEGORIES:
+        await callback.answer("Невідома категорія.", show_alert=True)
+        return
+
+    user = callback.from_user
+    chat_id = callback.message.chat.id
+    db.upsert_member(chat_id, user.id, user.username, user.full_name)
+    amount, jackpot = roll_bonus()
+    if BOT_MODE == "improved":
+        allowed, total = db.try_daily_add(chat_id, user.id, category, local_day(), amount)
+        if not allowed:
+            await callback.answer("Бонус у цій категорії вже отримано сьогодні.", show_alert=True)
+            return
+    else:
+        total = db.add_cm(chat_id, user.id, category, amount)
+
+    await callback.answer("Джекпот! +100 см" if jackpot else f"Бонус +{amount} см")
+    result_title = "🎰 <b>ДЖЕКПОТ!</b>" if jackpot else "🎉 <b>Бонус отримано!</b>"
+    result_detail = "Неймовірна удача — випало <b>+100 см</b>!" if jackpot else f"Тобі випало <b>+{amount} см</b>."
+    await callback.message.answer(
+        f"{result_title} {escape(user.full_name)}\n"
+        f"{result_detail} Категорія: <b>{CATEGORIES[category]}</b>.\n"
+        f"Тепер у тебе: <b>{total} см</b>."
+    )
+
+
+@router.callback_query(F.data.startswith("duelcat:"))
+async def duel_category_callback(callback: CallbackQuery) -> None:
+    if not callback.from_user:
+        await callback.answer()
+        return
+    if not db.is_adult(callback.from_user.id):
+        await callback.answer("Спочатку підтверди вік 18+ у приватному чаті з ботом: /confirm18", show_alert=True)
+        return
+    if not isinstance(callback.message, Message):
+        await callback.answer("Не вдалося вибрати категорію.", show_alert=True)
+        return
+    category = callback.data.split(":", 1)[1]
+    if category not in CATEGORIES:
+        await callback.answer("Невідома категорія.", show_alert=True)
+        return
+    user = callback.from_user
+    db.upsert_member(callback.message.chat.id, user.id, user.username, user.full_name)
+    pending_duel_category[(callback.message.chat.id, user.id)] = category
+    await callback.answer(f"Категорія: {CATEGORIES[category]}")
+    await callback.message.answer(
+        f"⚔️ Категорія дуелі: <b>{CATEGORIES[category]}</b>.\n\n"
+        "Тепер виклич суперника одним зі способів:\n"
+        f"• <code>/duel @username 5</code> — ставка 5 см у категорії «{CATEGORIES[category]}».\n"
+        "• Або відповідай на повідомлення суперника командою <code>/duel 5</code>.\n\n"
+        "Також можна використати повну команду без попереднього вибору категорії: "
+        "<code>/duel @username сиськи 5</code>."
+    )
+
+
+@router.callback_query(F.data.startswith("top:"))
+async def top_category_callback(callback: CallbackQuery) -> None:
+    if not callback.from_user:
+        await callback.answer()
+        return
+    if not db.is_adult(callback.from_user.id):
+        await callback.answer("Спочатку підтверди вік 18+ у приватному чаті з ботом: /confirm18", show_alert=True)
+        return
+    if not isinstance(callback.message, Message):
+        await callback.answer("Не вдалося відкрити рейтинг.", show_alert=True)
+        return
+    category = callback.data.split(":", 1)[1]
+    if category not in CATEGORIES:
+        await callback.answer("Невідома категорія.", show_alert=True)
+        return
+    user = callback.from_user
+    db.upsert_member(callback.message.chat.id, user.id, user.username, user.full_name)
+    rows = db.top(callback.message.chat.id, category)
+    await callback.answer()
+    if not rows:
+        await callback.message.answer(f"У категорії <b>{CATEGORIES[category]}</b> поки немає результатів.")
+        return
+    lines = [f"🏆 <b>ТОП групи — {CATEGORIES[category]}</b>"]
+    medals = ["🥇", "🥈", "🥉"]
+    for index, row in enumerate(rows, start=1):
+        medal = medals[index - 1] if index <= 3 else f"{index}."
+        name = escape(str(row["full_name"]))
+        if row["username"]:
+            name += f" (@{escape(str(row['username']))})"
+        lines.append(f"{medal} {name} — <b>{row['cm']} см</b>")
+    await callback.message.answer("\n".join(lines))
+
+
+# Ignore callbacks from obsolete keyboards that may remain in chat history.
 @router.callback_query()
-async def obsolete_button_callback(callback: CallbackQuery) -> None:
-    await callback.answer("Кнопки вимкнено. Використовуй команди: /menu", show_alert=True)
+async def unknown_callback(callback: CallbackQuery) -> None:
+    await callback.answer("Ця кнопка застаріла. Напиши /menu, щоб відкрити актуальне меню.", show_alert=True)
 
 
 async def main() -> None:
@@ -830,11 +1003,12 @@ async def main() -> None:
 
     commands = [
         BotCommand(command="start", description="Запустити бота"),
-        BotCommand(command="menu", description="Список усіх команд"),
+        BotCommand(command="menu", description="Список усіх команд (без кнопок)"),
+        BotCommand(command="bonus", description="Вибрати категорію бонусу"),
         BotCommand(command="confirm18", description="Підтвердити вік 18+ у приваті"),
         BotCommand(command="under18", description="Відмовитися від доступу 18+"),
-        BotCommand(command="add", description="Додати бонус: /add сиськи"),
-        BotCommand(command="top", description="Рейтинг: /top сиськи"),
+        BotCommand(command="add", description="Додати бонус або вибрати категорію"),
+        BotCommand(command="top", description="Вибрати або показати рейтинг"),
         BotCommand(command="profile", description="Показати свій профіль"),
         BotCommand(command="duel", description="Викликати на дуель"),
         BotCommand(command="accept", description="Прийняти дуель за ID"),
@@ -846,7 +1020,7 @@ async def main() -> None:
     except Exception as exc:
         print(f"Не вдалося оновити список команд Telegram: {exc}")
 
-    print(f"Бот @{bot_username} запущений у режимі: {MODE_NAME} (команди only; кнопок немає)")
+    print(f"Бот @{bot_username} запущений у режимі: {MODE_NAME} (окремі команди + локальні inline-підменю; без головного меню)")
     await dp.start_polling(bot)
 
 
