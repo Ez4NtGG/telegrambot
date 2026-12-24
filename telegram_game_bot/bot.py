@@ -11,18 +11,11 @@ from pathlib import Path
 from typing import Iterator
 from zoneinfo import ZoneInfo
 
-from aiogram import Bot, Dispatcher, F, Router
+from aiogram import Bot, Dispatcher, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandObject, CommandStart
-from aiogram.types import (
-    CallbackQuery,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    KeyboardButton,
-    Message,
-    ReplyKeyboardMarkup,
-)
+from aiogram.types import BotCommand, CallbackQuery, Message, ReplyKeyboardRemove
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -127,10 +120,27 @@ class Database:
                     stake INTEGER NOT NULL,
                     finished_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS chat_keyboard_state (
+                    chat_id INTEGER PRIMARY KEY,
+                    registered_at TEXT NOT NULL
+                );
+                -- Existing chats already received the reply keyboard in the old version.
+                -- Mark them as registered so /start won't resend it and pop it open again.
+                INSERT OR IGNORE INTO chat_keyboard_state(chat_id, registered_at)
+                SELECT DISTINCT chat_id, CURRENT_TIMESTAMP FROM members;
                 CREATE INDEX IF NOT EXISTS idx_stats_top ON stats(chat_id, category, cm DESC);
                 CREATE INDEX IF NOT EXISTS idx_duels_status ON duels(chat_id, status, expires_at);
                 """
             )
+
+    def register_chat_keyboard_once(self, chat_id: int) -> bool:
+        """Return True only the first time a group receives the custom keyboard."""
+        with self.connect() as conn:
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO chat_keyboard_state(chat_id, registered_at) VALUES(?, ?)",
+                (chat_id, datetime.now(timezone.utc).isoformat()),
+            )
+            return cursor.rowcount == 1
 
     def is_adult(self, user_id: int) -> bool:
         with self.connect() as conn:
@@ -373,42 +383,11 @@ class Database:
             return True, "Дуель завершена.", duel
 
 
+# Create the mount directory when running locally or in a container.
+if DB_PATH != ":memory:":
+    Path(DB_PATH).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
+
 db = Database(DB_PATH)
-
-
-def main_keyboard() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text="➕ Додати"), KeyboardButton(text="🏆 ТОП")],
-            [KeyboardButton(text="⚔️ Дуель"), KeyboardButton(text="👤 Профіль")],
-            [KeyboardButton(text="ℹ️ Правила")],
-        ],
-        resize_keyboard=True,
-        input_field_placeholder="Обери дію",
-    )
-
-
-def age_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Мені є 18 років", callback_data="age:yes")],
-        [InlineKeyboardButton(text="Мені немає 18", callback_data="age:no")],
-    ])
-
-
-def category_keyboard(prefix: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=CATEGORIES["boobs"], callback_data=f"{prefix}:boobs"),
-         InlineKeyboardButton(text=CATEGORIES["ass"], callback_data=f"{prefix}:ass"),
-         InlineKeyboardButton(text=CATEGORIES["dick"], callback_data=f"{prefix}:dick")]
-    ])
-
-
-def duel_keyboard(duel_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✅ Прийняти", callback_data=f"duel:accept:{duel_id}"),
-         InlineKeyboardButton(text="❌ Відхилити", callback_data=f"duel:decline:{duel_id}")]
-    ])
-
 
 def escape(value: str | None) -> str:
     return html.escape(value or "Учасник", quote=True)
@@ -439,8 +418,31 @@ def age_gate_text() -> str:
     return (
         "🔞 <b>Перевірка віку</b>\n\n"
         "Цей ігровий бот призначений виключно для повнолітніх (18+). "
-        "Підтверди, що тобі виповнилося 18 років. Усі сантиметри в боті — "
-        "умовні ігрові бали, а не реальні вимірювання."
+        "Щоб підтвердити вік, надішли команду <code>/confirm18</code>.\n"
+        "Якщо тобі немає 18 років, надішли <code>/under18</code>. "
+        "Усі сантиметри — умовні ігрові бали, не реальні вимірювання."
+    )
+
+
+def command_help_text() -> str:
+    return (
+        "👑 <b>Керування ботом — тільки командами</b>\n\n"
+        "<b>Основні команди</b>\n"
+        "• <code>/add сиськи</code> — отримати бонус у категорії\n"
+        "• <code>/add жопа</code> — отримати бонус у категорії\n"
+        "• <code>/add член</code> — отримати бонус у категорії\n"
+        "• <code>/top сиськи</code> — рейтинг категорії\n"
+        "• <code>/top жопа</code> — рейтинг категорії\n"
+        "• <code>/top член</code> — рейтинг категорії\n"
+        "• <code>/profile</code> — твій профіль у цій групі\n"
+        "• <code>/duel @username сиськи 5</code> — виклик на дуель\n"
+        "• <code>/accept ID</code> — прийняти виклик\n"
+        "• <code>/decline ID</code> — відхилити виклик\n"
+        "• <code>/rules</code> — правила гри\n"
+        "• <code>/menu</code> — показати цей список\n\n"
+        "Для дуелі бот надішле її номер (ID). Відповідай командою "
+        "<code>/accept ID</code> або <code>/decline ID</code>.\n"
+        "Категорії можна писати українською або англійською."
     )
 
 
@@ -450,234 +452,207 @@ async def authorize_message(message: Message) -> bool:
         return False
     if not db.is_adult(user.id):
         if message.chat.type == "private":
-            await message.answer(age_gate_text(), reply_markup=age_keyboard())
+            await message.answer(age_gate_text())
         else:
-            link = f"https://t.me/{bot_username}?start=verify" if bot_username else "відкрий бота в особистих повідомленнях"
+            link = (
+                f"https://t.me/{bot_username}?start=verify"
+                if bot_username else "відкрий бота в особистих повідомленнях"
+            )
             await message.answer(
-                f"🔞 Спочатку підтверди вік 18+ в особистих повідомленнях: {link}"
+                "🔞 Спочатку підтверди вік 18+ в особистих повідомленнях: "
+                f"{link}\nНадішли боту команду <code>/confirm18</code>."
             )
         return False
     db.upsert_member(message.chat.id, user.id, user.username, user.full_name)
     return True
 
 
-async def authorize_callback(callback: CallbackQuery) -> bool:
-    user = callback.from_user
-    if not callback.message:
-        await callback.answer("Повідомлення недоступне.", show_alert=True)
-        return False
-    if not db.is_adult(user.id):
-        await callback.answer("Спочатку підтверди вік 18+ в особистих повідомленнях із ботом.", show_alert=True)
-        return False
-    db.upsert_member(callback.message.chat.id, user.id, user.username, user.full_name)
-    return True
-
-
-async def show_top(message: Message) -> None:
-    await message.answer("🏆 <b>Обери категорію для рейтингу:</b>", reply_markup=category_keyboard("top"))
-
-
-async def show_profile(message: Message) -> None:
-    user = message.from_user
-    if not user:
-        return
-    values = db.profile(message.chat.id, user.id)
-    lines = [f"👤 <b>Профіль {escape(user.full_name)}</b>"]
+def build_profile_text(chat_id: int, user_id: int, full_name: str) -> str:
+    values = db.profile(chat_id, user_id)
+    lines = [f"👤 <b>Профіль {escape(full_name)}</b>"]
     for key, label in CATEGORIES.items():
         lines.append(f"• {label}: <b>{values[key]} см</b>")
-    wins, losses, history = db.duel_record(message.chat.id, user.id)
+    wins, losses, history = db.duel_record(chat_id, user_id)
     lines.append(f"\n⚔️ Перемоги: <b>{wins}</b> | Поразки: <b>{losses}</b>")
     if BOT_MODE == "improved" and history:
         lines.append("\n<b>Останні дуелі:</b>")
         for item in history:
-            opponent_id = int(item["target_id"] if int(item["challenger_id"]) == user.id else item["challenger_id"])
-            opponent = db.member(message.chat.id, opponent_id)
-            outcome = "перемога" if int(item["winner_id"]) == user.id else "поразка"
+            opponent_id = int(
+                item["target_id"] if int(item["challenger_id"]) == user_id
+                else item["challenger_id"]
+            )
+            opponent = db.member(chat_id, opponent_id)
+            outcome = "перемога" if int(item["winner_id"]) == user_id else "поразка"
+            opponent_name = escape(str(opponent["full_name"])) if opponent else "Учасник"
             lines.append(
                 f"• {CATEGORIES[item['category']]} — {outcome}, ставка {item['stake']} см "
-                f"(суперник: {escape(opponent['full_name']) if opponent else 'Учасник'})"
+                f"(суперник: {opponent_name})"
             )
-    await message.answer("\n".join(lines), reply_markup=main_keyboard())
+    return "\n".join(lines)
 
 
-@router.message(CommandStart())
-async def start_handler(message: Message) -> None:
-    if message.chat.type == "private":
-        if not db.is_adult(message.from_user.id):
-            await message.answer(age_gate_text(), reply_markup=age_keyboard())
-            return
-        db.upsert_member(message.chat.id, message.from_user.id, message.from_user.username, message.from_user.full_name)
-        await message.answer(
-            f"Привіт! Це ігровий бот 18+ у режимі <b>{MODE_NAME}</b>.\n\n"
-            "Додай мене до групи, щоб вести спільний рейтинг і грати в дуелі. "
-            "Статистика в кожній групі окрема.",
-            reply_markup=main_keyboard(),
-        )
-        return
-    if not await authorize_message(message):
-        return
-    await message.answer("Бот активний у цій групі. Обирай дію:", reply_markup=main_keyboard())
-
-
-@router.callback_query(F.data == "age:yes")
-async def age_yes(callback: CallbackQuery) -> None:
-    if not callback.message or callback.message.chat.type != "private":
-        await callback.answer("Підтвердження доступне в особистих повідомленнях.", show_alert=True)
-        return
-    db.set_adult(callback.from_user.id, True)
-    db.upsert_member(callback.message.chat.id, callback.from_user.id, callback.from_user.username, callback.from_user.full_name)
-    await callback.answer("Вік підтверджено.")
-    await callback.message.answer(
-        "✅ Доступ активовано. Пам’ятай: це лише гра з умовними балами.",
-        reply_markup=main_keyboard(),
-    )
-
-
-@router.callback_query(F.data == "age:no")
-async def age_no(callback: CallbackQuery) -> None:
-    if not callback.message or callback.message.chat.type != "private":
-        await callback.answer("Ця дія доступна в особистих повідомленнях.", show_alert=True)
-        return
-    db.set_adult(callback.from_user.id, False)
-    await callback.answer("Доступ не надано.", show_alert=True)
-    await callback.message.answer("Доступ до цього бота дозволений лише повнолітнім.")
-
-
-@router.message(Command("menu"))
-async def menu_command(message: Message) -> None:
-    if await authorize_message(message):
-        await message.answer("Обери дію:", reply_markup=main_keyboard())
-
-
-@router.message(Command("rules"))
-@router.message(F.text == "ℹ️ Правила")
-async def rules_handler(message: Message) -> None:
-    if not await authorize_message(message):
-        return
+def rules_text() -> str:
     if BOT_MODE == "classic":
         text = (
             "ℹ️ <b>Правила — класичний режим</b>\n\n"
             "1. Звичайний бонус — від 1 до 10 см; із шансом 1% випадає джекпот +100 см.\n"
             "2. Додавати можна без денного ліміту.\n"
-            "3. Для дуелі напиши: <code>/duel @username сиськи 5</code>.\n"
-            "4. Суперник приймає або відхиляє виклик кнопкою. Переможець визначається випадково.\n"
+            "3. Дуель: <code>/duel @username сиськи 5</code>.\n"
+            "4. Суперник приймає або відхиляє виклик командами /accept ID або /decline ID.\n"
             "5. Обидва мають мати щонайменше стільки балів, скільки становить ставка.\n"
-            "6. Переможець отримує ставку, у суперника вона віднімається."
+            "6. Переможець визначається випадково 50/50 та отримує ставку суперника."
         )
     else:
         text = (
             "ℹ️ <b>Правила — покращений режим</b>\n\n"
             "1. У кожній категорії можна отримати бонус один раз на день: зазвичай від 1 до 10 см.\n"
             "2. Є шанс 1% виграти джекпот +100 см замість звичайного бонусу.\n"
-            "3. Для дуелі напиши: <code>/duel @username сиськи 5</code>.\n"
-            "4. Суперник має прийняти виклик протягом 3 хвилин.\n"
-            "5. Переможець визначається чесним кидком кубиків: найкращий результат із трьох раундів.\n"
-            "6. Обидва гравці повинні мати достатньо балів для ставки.\n"
-            "7. Не можна брати участь у кількох активних дуелях одночасно.\n"
-            "8. Є профіль, історія дуелей і рейтинг окремо для кожної групи."
+            "3. Дуель: <code>/duel @username сиськи 5</code>.\n"
+            "4. Суперник має прийняти виклик командою /accept ID протягом 3 хвилин.\n"
+            "5. Для відмови використай /decline ID.\n"
+            "6. Переможець визначається кидками кубиків: найкращий результат із трьох раундів.\n"
+            "7. Обидва гравці повинні мати достатньо балів для ставки.\n"
+            "8. Не можна брати участь у кількох активних дуелях одночасно."
         )
-    text += "\n\nУсі сантиметри — умовні ігрові бали. Ставки лише віртуальні, без реальних грошей."
-    await message.answer(text, reply_markup=main_keyboard())
+    return text + "\n\nУсі сантиметри — умовні ігрові бали. Ставки лише віртуальні, без реальних грошей."
 
 
-@router.message(F.text == "➕ Додати")
-async def add_menu(message: Message) -> None:
+@router.message(CommandStart())
+async def start_handler(message: Message) -> None:
+    user = message.from_user
+    if not user:
+        return
+    if message.chat.type == "private" and not db.is_adult(user.id):
+        await message.answer(age_gate_text(), reply_markup=ReplyKeyboardRemove())
+        return
+    if not await authorize_message(message):
+        return
+    intro = (
+        f"Привіт! Це ігровий бот 18+ у режимі <b>{MODE_NAME}</b>.\n\n"
+        "Усі дії виконуються командами — жодних кнопок у чаті.\n"
+        "Надішли /menu, щоб побачити список команд.\n"
+        "Статистика в кожній групі окрема."
+    )
+    # ReplyKeyboardRemove clears the old custom keyboard from earlier bot versions.
+    await message.answer(intro, reply_markup=ReplyKeyboardRemove())
+
+
+@router.message(Command("confirm18"))
+async def confirm_age_command(message: Message) -> None:
+    if message.chat.type != "private" or not message.from_user:
+        await message.answer("Підтвердження 18+ доступне лише в особистих повідомленнях із ботом.")
+        return
+    db.set_adult(message.from_user.id, True)
+    db.upsert_member(
+        message.chat.id, message.from_user.id,
+        message.from_user.username, message.from_user.full_name
+    )
+    await message.answer(
+        "✅ Вік підтверджено. Тепер додай бота до групи та використовуй /menu. "
+        "Усі сантиметри — лише умовні ігрові бали.",
+        reply_markup=ReplyKeyboardRemove(),
+    )
+
+
+@router.message(Command("under18"))
+async def under_age_command(message: Message) -> None:
+    if not message.from_user:
+        return
+    db.set_adult(message.from_user.id, False)
+    await message.answer("Доступ до цього бота дозволений лише повнолітнім (18+).", reply_markup=ReplyKeyboardRemove())
+
+
+@router.message(Command("menu"))
+@router.message(Command("help"))
+async def menu_command(message: Message) -> None:
     if await authorize_message(message):
-        await message.answer("➕ <b>Що будемо прокачувати?</b>", reply_markup=category_keyboard("add"))
+        # Removes a legacy reply keyboard from previous releases. No new keyboard is sent.
+        await message.answer(command_help_text(), reply_markup=ReplyKeyboardRemove())
 
 
-@router.callback_query(F.data.startswith("add:"))
-async def add_callback(callback: CallbackQuery) -> None:
-    if not await authorize_callback(callback):
+@router.message(Command("rules"))
+async def rules_handler(message: Message) -> None:
+    if await authorize_message(message):
+        await message.answer(rules_text())
+
+
+@router.message(Command("add"))
+async def add_command(message: Message, command: CommandObject) -> None:
+    if not await authorize_message(message) or not message.from_user:
         return
-    if not callback.message:
+    raw_category = (command.args or "").strip().lower()
+    category = ALIASES.get(raw_category)
+    if not category:
+        await message.answer(
+            "Вкажи категорію: <code>/add сиськи</code>, "
+            "<code>/add жопа</code> або <code>/add член</code>."
+        )
         return
-    category = callback.data.split(":", 1)[1]
-    if category not in CATEGORIES:
-        await callback.answer("Невідома категорія.", show_alert=True)
-        return
+
     amount, jackpot = roll_bonus()
-    chat_id = callback.message.chat.id
-    user_id = callback.from_user.id
+    chat_id = message.chat.id
+    user_id = message.from_user.id
     if BOT_MODE == "improved":
         allowed, total = db.try_daily_add(chat_id, user_id, category, local_day(), amount)
         if not allowed:
-            await callback.answer("У цій категорії ти вже отримав бонус сьогодні.", show_alert=True)
+            await message.answer(
+                f"⏳ У категорії <b>{CATEGORIES[category]}</b> ти вже отримав бонус сьогодні. "
+                "Спробуй після опівночі за німецьким часом."
+            )
             return
     else:
         total = db.add_cm(chat_id, user_id, category, amount)
+
     if jackpot:
-        await callback.answer("🎰 ДЖЕКПОТ! +100 см!", show_alert=True)
         result_title = "🎰 <b>ДЖЕКПОТ!</b>"
-        result_detail = "Тобі неймовірно пощастило — випало <b>+100 см</b>!"
+        result_detail = "Неймовірна удача — випало <b>+100 см</b>!"
     else:
-        await callback.answer(f"+{amount} см!")
         result_title = "🎉 <b>Бонус отримано!</b>"
         result_detail = f"Тобі випало <b>+{amount} см</b>."
-    await callback.message.answer(
-        f"{result_title} {escape(callback.from_user.full_name)}\n"
+    await message.answer(
+        f"{result_title} {escape(message.from_user.full_name)}\n"
         f"{result_detail} Категорія: <b>{CATEGORIES[category]}</b>.\n"
         f"Тепер у тебе: <b>{total} см</b>."
     )
 
 
-@router.message(F.text == "🏆 ТОП")
 @router.message(Command("top"))
-async def top_menu(message: Message) -> None:
-    if await authorize_message(message):
-        await show_top(message)
-
-
-@router.callback_query(F.data.startswith("top:"))
-async def top_callback(callback: CallbackQuery) -> None:
-    if not await authorize_callback(callback):
-        return
-    if not callback.message:
-        return
-    category = callback.data.split(":", 1)[1]
-    if category not in CATEGORIES:
-        await callback.answer("Невідома категорія.", show_alert=True)
-        return
-    rows = db.top(callback.message.chat.id, category)
-    if not rows:
-        await callback.message.answer(f"У категорії <b>{CATEGORIES[category]}</b> поки немає результатів.")
-    else:
-        lines = [f"🏆 <b>ТОП групи — {CATEGORIES[category]}</b>"]
-        medals = ["🥇", "🥈", "🥉"]
-        for index, row in enumerate(rows, start=1):
-            medal = medals[index - 1] if index <= 3 else f"{index}."
-            name = escape(str(row["full_name"]))
-            username = row["username"]
-            if username:
-                name += f" (@{escape(str(username))})"
-            lines.append(f"{medal} {name} — <b>{row['cm']} см</b>")
-        await callback.message.answer("\n".join(lines))
-    await callback.answer()
-
-
-@router.message(F.text == "👤 Профіль")
-@router.message(Command("profile"))
-async def profile_handler(message: Message) -> None:
-    if await authorize_message(message):
-        await show_profile(message)
-
-
-@router.message(F.text == "⚔️ Дуель")
-async def duel_help(message: Message) -> None:
+async def top_command(message: Message, command: CommandObject) -> None:
     if not await authorize_message(message):
         return
-    await message.answer(
-        "⚔️ <b>Як викликати на дуель</b>\n\n"
-        "Напиши в групі команду у форматі:\n"
-        "<code>/duel @username сиськи 5</code>\n\n"
-        "Замість «сиськи» можна вказати «жопа» або «член». "
-        "Число в кінці — ставка в сантиметрах. Суперник має хоча б раз скористатися ботом у цій групі."
-    )
+    raw_category = (command.args or "").strip().lower()
+    category = ALIASES.get(raw_category)
+    if not category:
+        await message.answer(
+            "Вкажи категорію: <code>/top сиськи</code>, "
+            "<code>/top жопа</code> або <code>/top член</code>."
+        )
+        return
+    rows = db.top(message.chat.id, category)
+    if not rows:
+        await message.answer(f"У категорії <b>{CATEGORIES[category]}</b> поки немає результатів.")
+        return
+    lines = [f"🏆 <b>ТОП групи — {CATEGORIES[category]}</b>"]
+    medals = ["🥇", "🥈", "🥉"]
+    for index, row in enumerate(rows, start=1):
+        medal = medals[index - 1] if index <= 3 else f"{index}."
+        name = escape(str(row["full_name"]))
+        if row["username"]:
+            name += f" (@{escape(str(row['username']))})"
+        lines.append(f"{medal} {name} — <b>{row['cm']} см</b>")
+    await message.answer("\n".join(lines))
+
+
+@router.message(Command("profile"))
+async def profile_handler(message: Message) -> None:
+    if not await authorize_message(message) or not message.from_user:
+        return
+    await message.answer(build_profile_text(message.chat.id, message.from_user.id, message.from_user.full_name))
 
 
 @router.message(Command("duel"))
 async def duel_command(message: Message, command: CommandObject) -> None:
-    if not await authorize_message(message):
+    if not await authorize_message(message) or not message.from_user:
         return
     if message.chat.type == "private":
         await message.answer("Дуелі доступні в групах, де додано бота.")
@@ -688,7 +663,6 @@ async def duel_command(message: Message, command: CommandObject) -> None:
     target_member: sqlite3.Row | None = None
     category: str | None = None
     stake: int | None = None
-
     try:
         if message.reply_to_message and message.reply_to_message.from_user and len(args) == 2:
             target_user = message.reply_to_message.from_user
@@ -710,16 +684,16 @@ async def duel_command(message: Message, command: CommandObject) -> None:
             raise ValueError
     except (ValueError, TypeError):
         await message.answer(
-            "Формат команди:\n<code>/duel @username сиськи 5</code>\n"
+            "Формат команди: <code>/duel @username сиськи 5</code>\n"
             "Або відповіддю на повідомлення суперника: <code>/duel 5 сиськи</code>."
         )
         return
 
-    if not category or category not in CATEGORIES or stake is None or stake < 1:
+    if not category or stake is None or stake < 1:
         await message.answer("Вкажи категорію та ставку від 1 см. Наприклад: <code>/duel @username жопа 3</code>.")
         return
     if target_id is None or target_member is None:
-        await message.answer("Не знайшов цього учасника. Він має підтвердити 18+ і хоча б раз скористатися ботом у цій групі.")
+        await message.answer("Не знайшов учасника. Він має підтвердити 18+ і хоча б раз скористатися ботом у цій групі.")
         return
     if target_id == message.from_user.id:
         await message.answer("Не можна викликати самого себе 🙂")
@@ -741,56 +715,62 @@ async def duel_command(message: Message, command: CommandObject) -> None:
     if error:
         await message.answer(error)
         return
-    challenger = escape(message.from_user.full_name)
-    target_name = display_member(target_member)
     await message.answer(
-        f"⚔️ <b>Виклик на дуель!</b>\n\n"
-        f"{challenger} викликає {target_name}.\n"
-        f"Категорія: <b>{CATEGORIES[category]}</b>\n"
-        f"Ставка: <b>{stake} см</b> з кожного.\n\n"
-        f"Переможець забере ставку суперника. Час на відповідь: {CHALLENGE_MINUTES} хв.",
-        reply_markup=duel_keyboard(duel_id),
+        f"⚔️ <b>Виклик на дуель №{duel_id}!</b>\n\n"
+        f"{escape(message.from_user.full_name)} викликає {display_member(target_member)}.\n"
+        f"Категорія: <b>{CATEGORIES[category]}</b>\nСтавка: <b>{stake} см</b> з кожного.\n\n"
+        f"Переможець забере ставку суперника. Час на відповідь: {CHALLENGE_MINUTES} хв.\n"
+        f"Прийняти: <code>/accept {duel_id}</code>\n"
+        f"Відхилити: <code>/decline {duel_id}</code>"
     )
 
 
-@router.callback_query(F.data.startswith("duel:"))
-async def duel_callback(callback: CallbackQuery) -> None:
-    if not await authorize_callback(callback):
-        return
-    if not callback.message:
-        return
-    parts = callback.data.split(":")
-    if len(parts) != 3:
-        await callback.answer("Некоректний виклик.", show_alert=True)
-        return
-    action, duel_id_text = parts[1], parts[2]
+async def parse_duel_id(message: Message, command: CommandObject) -> int | None:
+    raw = (command.args or "").strip()
     try:
-        duel_id = int(duel_id_text)
+        duel_id = int(raw)
+        if duel_id > 0:
+            return duel_id
     except ValueError:
-        await callback.answer("Некоректний виклик.", show_alert=True)
+        pass
+    await message.answer("Вкажи номер дуелі. Наприклад: <code>/accept 12</code>.")
+    return None
+
+
+@router.message(Command("decline"))
+async def decline_command(message: Message, command: CommandObject) -> None:
+    if not await authorize_message(message) or not message.from_user:
+        return
+    duel_id = await parse_duel_id(message, command)
+    if duel_id is None:
         return
     duel = db.get_duel(duel_id)
-    if not duel:
-        await callback.answer("Виклик не знайдено.", show_alert=True)
+    if not duel or int(duel["chat_id"]) != message.chat.id:
+        await message.answer("Дуель із таким номером у цій групі не знайдена.")
         return
-    if int(duel["chat_id"]) != callback.message.chat.id:
-        await callback.answer("Цей виклик з іншої групи.", show_alert=True)
-        return
+    ok, result = db.decline_duel(duel_id, message.from_user.id)
+    await message.answer(("❌ " if ok else "⚠️ ") + result)
+    if ok:
+        await message.answer(f"Виклик №{duel_id} відхилено.")
 
-    if action == "decline":
-        ok, text = db.decline_duel(duel_id, callback.from_user.id)
-        await callback.answer(text, show_alert=not ok)
-        if ok:
-            await callback.message.edit_reply_markup(reply_markup=None)
-            await callback.message.answer(f"❌ {escape(callback.from_user.full_name)} відхилив дуель.")
-        return
 
-    if action != "accept":
-        await callback.answer("Невідома дія.", show_alert=True)
+@router.message(Command("accept"))
+async def accept_command(message: Message, command: CommandObject) -> None:
+    if not await authorize_message(message) or not message.from_user:
         return
-
+    duel_id = await parse_duel_id(message, command)
+    if duel_id is None:
+        return
+    duel = db.get_duel(duel_id)
+    if not duel or int(duel["chat_id"]) != message.chat.id:
+        await message.answer("Дуель із таким номером у цій групі не знайдена.")
+        return
     challenger_id = int(duel["challenger_id"])
     target_id = int(duel["target_id"])
+    if message.from_user.id != target_id:
+        await message.answer("Прийняти цей виклик може тільки користувач, якому він адресований.")
+        return
+
     if BOT_MODE == "classic":
         winner_id = secrets.choice([challenger_id, target_id])
         details = "Випадковий результат 50/50."
@@ -809,45 +789,64 @@ async def duel_callback(callback: CallbackQuery) -> None:
         winner_id = challenger_id if challenger_score > target_score else target_id
         details = f"Кубики (раунди): <code>{', '.join(rounds)}</code>."
 
-    ok, result_text, fresh_duel = db.finish_duel(duel_id, callback.from_user.id, winner_id)
-    await callback.answer(result_text, show_alert=not ok)
+    ok, result_text, fresh_duel = db.finish_duel(duel_id, message.from_user.id, winner_id)
     if not ok:
-        if result_text.startswith("Відхилити") or result_text.startswith("Прийняти"):
-            return
-        await callback.message.edit_reply_markup(reply_markup=None)
-        await callback.message.answer(result_text)
+        await message.answer(result_text)
         return
 
-    await callback.message.edit_reply_markup(reply_markup=None)
-    challenger_member = db.member(callback.message.chat.id, challenger_id)
-    target_member = db.member(callback.message.chat.id, target_id)
-    winner_member = db.member(callback.message.chat.id, winner_id)
+    challenger_member = db.member(message.chat.id, challenger_id)
+    target_member = db.member(message.chat.id, target_id)
+    winner_member = db.member(message.chat.id, winner_id)
     loser_id = target_id if winner_id == challenger_id else challenger_id
-    loser_member = db.member(callback.message.chat.id, loser_id)
+    loser_member = db.member(message.chat.id, loser_id)
     category_label = CATEGORIES[str(duel["category"])]
-    winner_total = db.balance(callback.message.chat.id, winner_id, str(duel["category"]))
-    loser_total = db.balance(callback.message.chat.id, loser_id, str(duel["category"]))
-    await callback.message.answer(
-        f"🏁 <b>Дуель завершена!</b>\n\n"
+    winner_total = db.balance(message.chat.id, winner_id, str(duel["category"]))
+    loser_total = db.balance(message.chat.id, loser_id, str(duel["category"]))
+    await message.answer(
+        f"🏁 <b>Дуель №{duel_id} завершена!</b>\n\n"
         f"Переможець: <b>{display_member(winner_member)}</b> 🏆\n"
         f"Програв: {display_member(loser_member)}\n"
-        f"Категорія: <b>{category_label}</b>\n"
-        f"Ставка: <b>{duel['stake']} см</b>\n"
-        f"{details}\n\n"
-        f"Баланс переможця: <b>{winner_total} см</b>\n"
+        f"Категорія: <b>{category_label}</b>\nСтавка: <b>{duel['stake']} см</b>\n"
+        f"{details}\n\nБаланс переможця: <b>{winner_total} см</b>\n"
         f"Баланс другого гравця: <b>{loser_total} см</b>"
     )
 
 
+# Old inline-menu messages from previous versions may still exist in chat history.
+# Acknowledge their callbacks without creating or displaying any new buttons.
+@router.callback_query()
+async def obsolete_button_callback(callback: CallbackQuery) -> None:
+    await callback.answer("Кнопки вимкнено. Використовуй команди: /menu", show_alert=True)
+
+
 async def main() -> None:
     if not BOT_TOKEN:
-        raise RuntimeError("Не задано BOT_TOKEN. Створи .env за прикладом .env.example")
+        raise RuntimeError("Не задано BOT_TOKEN. Додай змінну BOT_TOKEN у Railway Variables.")
     db.init()
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     global bot_username
     me = await bot.get_me()
     bot_username = me.username or ""
-    print(f"Бот @{bot_username} запущений у режимі: {MODE_NAME}")
+
+    commands = [
+        BotCommand(command="start", description="Запустити бота"),
+        BotCommand(command="menu", description="Список усіх команд"),
+        BotCommand(command="confirm18", description="Підтвердити вік 18+ у приваті"),
+        BotCommand(command="under18", description="Відмовитися від доступу 18+"),
+        BotCommand(command="add", description="Додати бонус: /add сиськи"),
+        BotCommand(command="top", description="Рейтинг: /top сиськи"),
+        BotCommand(command="profile", description="Показати свій профіль"),
+        BotCommand(command="duel", description="Викликати на дуель"),
+        BotCommand(command="accept", description="Прийняти дуель за ID"),
+        BotCommand(command="decline", description="Відхилити дуель за ID"),
+        BotCommand(command="rules", description="Правила гри"),
+    ]
+    try:
+        await bot.set_my_commands(commands)
+    except Exception as exc:
+        print(f"Не вдалося оновити список команд Telegram: {exc}")
+
+    print(f"Бот @{bot_username} запущений у режимі: {MODE_NAME} (команди only; кнопок немає)")
     await dp.start_polling(bot)
 
 
