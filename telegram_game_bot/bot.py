@@ -19,9 +19,8 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    KeyboardButton,
     Message,
-    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
 )
 from dotenv import load_dotenv
 
@@ -127,10 +126,27 @@ class Database:
                     stake INTEGER NOT NULL,
                     finished_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS chat_keyboard_state (
+                    chat_id INTEGER PRIMARY KEY,
+                    registered_at TEXT NOT NULL
+                );
+                -- Existing chats already received the reply keyboard in the old version.
+                -- Mark them as registered so /start won't resend it and pop it open again.
+                INSERT OR IGNORE INTO chat_keyboard_state(chat_id, registered_at)
+                SELECT DISTINCT chat_id, CURRENT_TIMESTAMP FROM members;
                 CREATE INDEX IF NOT EXISTS idx_stats_top ON stats(chat_id, category, cm DESC);
                 CREATE INDEX IF NOT EXISTS idx_duels_status ON duels(chat_id, status, expires_at);
                 """
             )
+
+    def register_chat_keyboard_once(self, chat_id: int) -> bool:
+        """Return True only the first time a group receives the custom keyboard."""
+        with self.connect() as conn:
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO chat_keyboard_state(chat_id, registered_at) VALUES(?, ?)",
+                (chat_id, datetime.now(timezone.utc).isoformat()),
+            )
+            return cursor.rowcount == 1
 
     def is_adult(self, user_id: int) -> bool:
         with self.connect() as conn:
@@ -376,15 +392,31 @@ class Database:
 db = Database(DB_PATH)
 
 
-def main_keyboard() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text="➕ Додати"), KeyboardButton(text="🏆 ТОП")],
-            [KeyboardButton(text="⚔️ Дуель"), KeyboardButton(text="👤 Профіль")],
-            [KeyboardButton(text="ℹ️ Правила")],
+def main_inline_keyboard() -> InlineKeyboardMarkup:
+    """Persistent menu attached to a bot message, not to the typing area."""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="➕ Додати", callback_data="menu:add"),
+            InlineKeyboardButton(text="🏆 ТОП", callback_data="menu:top"),
         ],
-        resize_keyboard=True,
-        input_field_placeholder="Обери дію",
+        [
+            InlineKeyboardButton(text="⚔️ Дуель", callback_data="menu:duel"),
+            InlineKeyboardButton(text="👤 Профіль", callback_data="menu:profile"),
+        ],
+        [InlineKeyboardButton(text="ℹ️ Правила", callback_data="menu:rules")],
+    ])
+
+
+async def send_group_menu(message: Message, *, clear_legacy_keyboard: bool = True) -> None:
+    """Remove any old reply keyboard, then show the inline menu under a bot message."""
+    if clear_legacy_keyboard:
+        await message.answer(
+            "✅ Стару клавіатуру біля поля вводу прибрано. Меню тепер буде під повідомленням бота.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+    await message.answer(
+        "👑 <b>Меню гри</b>\nОбери потрібну дію:",
+        reply_markup=main_inline_keyboard(),
     )
 
 
@@ -477,27 +509,30 @@ async def show_top(message: Message) -> None:
     await message.answer("🏆 <b>Обери категорію для рейтингу:</b>", reply_markup=category_keyboard("top"))
 
 
-async def show_profile(message: Message) -> None:
-    user = message.from_user
-    if not user:
-        return
-    values = db.profile(message.chat.id, user.id)
-    lines = [f"👤 <b>Профіль {escape(user.full_name)}</b>"]
+def build_profile_text(chat_id: int, user_id: int, full_name: str) -> str:
+    values = db.profile(chat_id, user_id)
+    lines = [f"👤 <b>Профіль {escape(full_name)}</b>"]
     for key, label in CATEGORIES.items():
         lines.append(f"• {label}: <b>{values[key]} см</b>")
-    wins, losses, history = db.duel_record(message.chat.id, user.id)
+    wins, losses, history = db.duel_record(chat_id, user_id)
     lines.append(f"\n⚔️ Перемоги: <b>{wins}</b> | Поразки: <b>{losses}</b>")
     if BOT_MODE == "improved" and history:
         lines.append("\n<b>Останні дуелі:</b>")
         for item in history:
-            opponent_id = int(item["target_id"] if int(item["challenger_id"]) == user.id else item["challenger_id"])
-            opponent = db.member(message.chat.id, opponent_id)
-            outcome = "перемога" if int(item["winner_id"]) == user.id else "поразка"
+            opponent_id = int(item["target_id"] if int(item["challenger_id"]) == user_id else item["challenger_id"])
+            opponent = db.member(chat_id, opponent_id)
+            outcome = "перемога" if int(item["winner_id"]) == user_id else "поразка"
             lines.append(
                 f"• {CATEGORIES[item['category']]} — {outcome}, ставка {item['stake']} см "
                 f"(суперник: {escape(opponent['full_name']) if opponent else 'Учасник'})"
             )
-    await message.answer("\n".join(lines), reply_markup=main_keyboard())
+    return "\n".join(lines)
+
+
+async def show_profile(message: Message) -> None:
+    user = message.from_user
+    if user:
+        await message.answer(build_profile_text(message.chat.id, user.id, user.full_name))
 
 
 @router.message(CommandStart())
@@ -511,12 +546,12 @@ async def start_handler(message: Message) -> None:
             f"Привіт! Це ігровий бот 18+ у режимі <b>{MODE_NAME}</b>.\n\n"
             "Додай мене до групи, щоб вести спільний рейтинг і грати в дуелі. "
             "Статистика в кожній групі окрема.",
-            reply_markup=main_keyboard(),
+            reply_markup=ReplyKeyboardRemove(),
         )
         return
     if not await authorize_message(message):
         return
-    await message.answer("Бот активний у цій групі. Обирай дію:", reply_markup=main_keyboard())
+    await send_group_menu(message, clear_legacy_keyboard=True)
 
 
 @router.callback_query(F.data == "age:yes")
@@ -528,8 +563,8 @@ async def age_yes(callback: CallbackQuery) -> None:
     db.upsert_member(callback.message.chat.id, callback.from_user.id, callback.from_user.username, callback.from_user.full_name)
     await callback.answer("Вік підтверджено.")
     await callback.message.answer(
-        "✅ Доступ активовано. Пам’ятай: це лише гра з умовними балами.",
-        reply_markup=main_keyboard(),
+        "✅ Доступ активовано. Пам’ятай: це лише гра з умовними балами. Меню можна відкрити командою /menu.",
+        reply_markup=ReplyKeyboardRemove(),
     )
 
 
@@ -546,14 +581,59 @@ async def age_no(callback: CallbackQuery) -> None:
 @router.message(Command("menu"))
 async def menu_command(message: Message) -> None:
     if await authorize_message(message):
-        await message.answer("Обери дію:", reply_markup=main_keyboard())
+        await send_group_menu(message, clear_legacy_keyboard=True)
 
 
-@router.message(Command("rules"))
-@router.message(F.text == "ℹ️ Правила")
-async def rules_handler(message: Message) -> None:
-    if not await authorize_message(message):
+@router.message(Command("hide"))
+async def hide_menu_command(message: Message) -> None:
+    await message.answer(
+        "Меню тепер розташоване під повідомленням бота. Його можна використовувати, "
+        "не відкриваючи клавіатуру біля поля вводу.",
+        reply_markup=ReplyKeyboardRemove(),
+    )
+
+
+@router.callback_query(F.data.startswith("menu:"))
+async def main_menu_callback(callback: CallbackQuery) -> None:
+    if not await authorize_callback(callback):
         return
+    if not callback.message:
+        return
+
+    action = callback.data.split(":", 1)[1]
+    chat_id = callback.message.chat.id
+    user = callback.from_user
+
+    if action == "add":
+        await callback.message.answer(
+            "➕ <b>Що будемо прокачувати?</b>",
+            reply_markup=category_keyboard("add"),
+        )
+    elif action == "top":
+        await callback.message.answer(
+            "🏆 <b>Обери категорію для рейтингу:</b>",
+            reply_markup=category_keyboard("top"),
+        )
+    elif action == "profile":
+        await callback.message.answer(build_profile_text(chat_id, user.id, user.full_name))
+    elif action == "duel":
+        await callback.message.answer(
+            "⚔️ <b>Як викликати на дуель</b>\n\n"
+            "Напиши в групі команду у форматі:\n"
+            "<code>/duel @username сиськи 5</code>\n\n"
+            "Замість «сиськи» можна вказати «жопа» або «член». "
+            "Число в кінці — ставка в сантиметрах. Суперник має хоча б раз скористатися ботом у цій групі."
+        )
+    elif action == "rules":
+        await callback.message.answer(rules_text())
+    else:
+        await callback.answer("Невідома дія меню.", show_alert=True)
+        return
+
+    await callback.answer()
+
+
+def rules_text() -> str:
     if BOT_MODE == "classic":
         text = (
             "ℹ️ <b>Правила — класичний режим</b>\n\n"
@@ -576,8 +656,14 @@ async def rules_handler(message: Message) -> None:
             "7. Не можна брати участь у кількох активних дуелях одночасно.\n"
             "8. Є профіль, історія дуелей і рейтинг окремо для кожної групи."
         )
-    text += "\n\nУсі сантиметри — умовні ігрові бали. Ставки лише віртуальні, без реальних грошей."
-    await message.answer(text, reply_markup=main_keyboard())
+    return text + "\n\nУсі сантиметри — умовні ігрові бали. Ставки лише віртуальні, без реальних грошей."
+
+
+@router.message(Command("rules"))
+@router.message(F.text == "ℹ️ Правила")
+async def rules_handler(message: Message) -> None:
+    if await authorize_message(message):
+        await message.answer(rules_text())
 
 
 @router.message(F.text == "➕ Додати")
