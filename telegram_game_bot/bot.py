@@ -128,10 +128,27 @@ class Database:
                     stake INTEGER NOT NULL,
                     finished_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS chat_keyboard_state (
+                    chat_id INTEGER PRIMARY KEY,
+                    registered_at TEXT NOT NULL
+                );
+                -- Existing chats already received the reply keyboard in the old version.
+                -- Mark them as registered so /start won't resend it and pop it open again.
+                INSERT OR IGNORE INTO chat_keyboard_state(chat_id, registered_at)
+                SELECT DISTINCT chat_id, CURRENT_TIMESTAMP FROM members;
                 CREATE INDEX IF NOT EXISTS idx_stats_top ON stats(chat_id, category, cm DESC);
                 CREATE INDEX IF NOT EXISTS idx_duels_status ON duels(chat_id, status, expires_at);
                 """
             )
+
+    def register_chat_keyboard_once(self, chat_id: int) -> bool:
+        """Return True only the first time a group receives the custom keyboard."""
+        with self.connect() as conn:
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO chat_keyboard_state(chat_id, registered_at) VALUES(?, ?)",
+                (chat_id, datetime.now(timezone.utc).isoformat()),
+            )
+            return cursor.rowcount == 1
 
     def is_adult(self, user_id: int) -> bool:
         with self.connect() as conn:
@@ -385,6 +402,11 @@ def main_keyboard() -> ReplyKeyboardMarkup:
             [KeyboardButton(text="ℹ️ Правила")],
         ],
         resize_keyboard=True,
+        # Do not force the custom keyboard to stay open.
+        # Keep it available behind Telegram's keyboard toggle icon.
+        is_persistent=False,
+        # Ask Telegram clients to collapse it after a button is used;
+        # the user can reopen it from the keyboard icon.
         one_time_keyboard=True,
         input_field_placeholder="Обери дію",
     )
@@ -518,12 +540,13 @@ async def start_handler(message: Message) -> None:
         return
     if not await authorize_message(message):
         return
+    # Register the custom keyboard once per group. Re-sending ReplyKeyboardMarkup
+    # on every /start can make Telegram pop the keyboard open after the user hid it.
+    keyboard = main_keyboard() if db.register_chat_keyboard_once(message.chat.id) else None
     await message.answer(
-        "Бот активний у цій групі. Меню доступне через клавіатуру Telegram: "
-        "натисни маленьку іконку клавіатури біля поля повідомлення, щоб "
-        "розгорнути або згорнути кнопки. Після вибору кнопки меню може "
-        "автоматично згортатися.",
-        reply_markup=main_keyboard(),
+        "Бот активний у цій групі. Меню доступне через маленьку іконку клавіатури "
+        "біля поля повідомлення. Натисни її, щоб відкрити або згорнути кнопки.",
+        reply_markup=keyboard,
     )
 
 
@@ -554,10 +577,13 @@ async def age_no(callback: CallbackQuery) -> None:
 @router.message(Command("menu"))
 async def menu_command(message: Message) -> None:
     if await authorize_message(message):
+        # Do not resend ReplyKeyboardMarkup here: that can make Telegram
+        # show the custom keyboard again after the user has collapsed it.
+        # The keyboard is registered by /start and remains available via
+        # Telegram's keyboard-toggle icon.
         await message.answer(
-            "Обери дію. Щоб згорнути або знову розгорнути меню, "
-            "натисни іконку клавіатури біля поля повідомлення.",
-            reply_markup=main_keyboard(),
+            "Меню доступне через маленьку іконку клавіатури біля поля повідомлення. "
+            "Натисни її, щоб відкрити або згорнути кнопки."
         )
 
 
